@@ -12,6 +12,10 @@ const eVaultFactories = {
     [CHAIN.SWELLCHAIN]: "0x238bF86bb451ec3CA69BB855f91BDA001aB118b9",
     [CHAIN.BOB]: "0x046a9837A61d6b6263f54F4E27EE072bA4bdC7e4",
     [CHAIN.BERACHAIN]: "0x5C13fb43ae9BAe8470f646ea647784534E9543AF",
+    [CHAIN.AVAX]: "0xaf4B4c18B17F6a2B32F6c398a3910bdCD7f26181",
+    [CHAIN.UNICHAIN]: "0xbAd8b5BDFB2bcbcd78Cc9f1573D3Aad6E865e752",
+    [CHAIN.BSC]: "0x7F53E2755eB3c43824E162F7F6F087832B9C9Df6",
+    [CHAIN.ARBITRUM]: "0x78Df1CF5bf06a7f27f2ACc580B934238C1b80D50",
 };
 
 
@@ -24,6 +28,8 @@ const eulerVaultABI = {
     asset: "function asset() view returns (address)",
     accumulatedFees: "function accumulatedFees() view returns (uint256)",
     convertToAssets: "function convertToAssets(uint256 shares) view returns (uint256)",
+    interestAccumulator: "function interestAccumulator() view returns (uint256)",
+    totalBorrows: "function totalBorrows() view returns (uint256)",
     convertFees: "event ConvertFees(address indexed account, address indexed protocolReceiver, address indexed governorReceiver, uint256 protocolShares, uint256 governorShares)",
     vaultStatus: "event VaultStatus(uint256 totalShares, uint256 totalBorrows, uint256 accumulatedFees, uint256 cash, uint256 interestAccumulator, uint256 interestRate, uint256 timestamp)",
     interestAccumulated: "event InterestAccrued(address indexed account, uint256 borrowIndex)"
@@ -42,64 +48,32 @@ const getVaults = async ({ createBalances, api, fromApi, toApi, getLogs, chain, 
         if (!underlying) underlyings[index] = ADDRESSES.null
     })
 
+    // Get interest accumulators and borrows at start and end of period
+    const accumulatorStart = await fromApi.multiCall({ calls: vaults, abi: eulerVaultABI.interestAccumulator })
+    const accumulatorEnd = await toApi.multiCall({ calls: vaults, abi: eulerVaultABI.interestAccumulator })
+    const totalBorrows = await toApi.multiCall({ calls: vaults, abi: eulerVaultABI.totalBorrows })
+    
+    // Get accumulated fees for revenue calculation
     const accumulatedFeesStart = await fromApi.multiCall({ calls: vaults, abi: eulerVaultABI.accumulatedFees })
     const accumulatedFeesEnd = await toApi.multiCall({ calls: vaults, abi: eulerVaultABI.accumulatedFees })
 
-    const yesterdayBlock = await sdk.blocks.getBlock(chain, fromTimestamp - 24 * 60 * 60, {})
-    const todayBlockminus1 = await sdk.blocks.getBlock(chain, fromTimestamp - 1, {})
-
-    const lastEventsFromPrevDay = await getLogs({
-        targets: vaults,
-        fromBlock: yesterdayBlock.number,
-        toBlock: todayBlockminus1.number,
-        eventAbi: eulerVaultABI.vaultStatus,
-        flatten: false
-    }).then(logs =>
-        logs.map(vaultLogs =>
-            vaultLogs.sort((a, b) => Number(b.timestamp) - Number(a.timestamp))[0]
-        )
-    )
-
-    const vaultStatusLogs = (await getLogs({
-        targets: vaults,
-        eventAbi: eulerVaultABI.vaultStatus,
-        flatten: false
-    }))
-
-    vaultStatusLogs.forEach((logs, vaultIndex) => {
-        const prevDayLog = lastEventsFromPrevDay[vaultIndex]
-
-        if (!prevDayLog) {
+    // Calculate daily fees from interest accumulator growth
+    accumulatorEnd.forEach((endValue, vaultIndex) => {
+        const startValue = accumulatorStart[vaultIndex]
+        const borrows = totalBorrows[vaultIndex]
+        
+        if (!startValue || !endValue || !borrows || BigInt(startValue) === 0n) {
             return
         }
 
-        if (logs.length === 0) {
-            return
+        // Calculate interest from accumulator growth: totalBorrows * (newAccumulator / oldAccumulator - 1)
+        const ratio = (BigInt(endValue) * BigInt(1e18)) / BigInt(startValue)
+        
+        // Only proceed if there was accumulator growth (ratio > 1e18)
+        if (ratio > BigInt(1e18)) {
+            const interest = (BigInt(borrows) * (ratio - BigInt(1e18))) / BigInt(1e18)
+            dailyFees.add(underlyings[vaultIndex], interest)
         }
-
-        logs.sort((a, b) => Number(a.timestamp) - Number(b.timestamp))
-        let totalInterest = 0n
-
-        const firstLog = logs[0]
-        const prevBorrows = BigInt(prevDayLog.totalBorrows.toString())
-        const firstRatio = (BigInt(firstLog.interestAccumulator.toString()) * BigInt(1e18)) /
-            BigInt(prevDayLog.interestAccumulator.toString())
-
-        totalInterest += (prevBorrows * (firstRatio - BigInt(1e18))) / BigInt(1e18)
-
-        for (let i = 1; i < logs.length; i++) {
-            const prev = logs[i - 1]
-            const current = logs[i]
-
-            const currentBorrows = BigInt(prev.totalBorrows.toString())
-            const ratio = (BigInt(current.interestAccumulator.toString()) * BigInt(1e18)) /
-                BigInt(prev.interestAccumulator.toString())
-
-            const interest = (currentBorrows * (ratio - BigInt(1e18))) / BigInt(1e18)
-            totalInterest += interest
-        }
-
-        dailyFees.add(underlyings[vaultIndex], totalInterest)
     })
 
     const logs = (await getLogs({ targets: vaults, eventAbi: eulerVaultABI.convertFees, flatten: false })).map((vaultLogs) => {
@@ -185,6 +159,26 @@ const adapters: Adapter = {
         [CHAIN.BERACHAIN]: {
             fetch,
             start: '2025-02-06',
+            meta: { methodology }
+        },
+        [CHAIN.AVAX]: {
+            fetch,
+            start: '2025-02-04',
+            meta: { methodology }
+        },
+        [CHAIN.UNICHAIN]: {
+            fetch,
+            start: '2025-02-11',
+            meta: { methodology }
+        },
+        [CHAIN.BSC]: {
+            fetch,
+            start: '2025-02-04',
+            meta: { methodology }
+        },
+        [CHAIN.ARBITRUM]: {
+            fetch,
+            start: '2025-01-30',
             meta: { methodology }
         },
     },
