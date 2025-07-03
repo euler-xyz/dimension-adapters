@@ -57,23 +57,36 @@ const getVaults = async ({ createBalances, api, fromApi, toApi, getLogs, chain, 
     const accumulatedFeesStart = await fromApi.multiCall({ calls: vaults, abi: eulerVaultABI.accumulatedFees })
     const accumulatedFeesEnd = await toApi.multiCall({ calls: vaults, abi: eulerVaultABI.accumulatedFees })
 
-    // Calculate daily fees from interest accumulator growth
-    accumulatorEnd.forEach((endValue, vaultIndex) => {
-        const startValue = accumulatorStart[vaultIndex]
-        const borrows = totalBorrows[vaultIndex]
+    const yesterdayBlock = await sdk.blocks.getBlock(chain, fromTimestamp - 24 * 60 * 60, {})
+    const todayBlockminus1 = await sdk.blocks.getBlock(chain, fromTimestamp - 1, {})
+
+    const lastEventsFromPrevDay = await getLogs({
+        targets: vaults,
+        fromBlock: yesterdayBlock.number,
+        toBlock: todayBlockminus1.number,
+        eventAbi: eulerVaultABI.vaultStatus,
+        flatten: false
+    }).then(logs =>
+        logs.map(vaultLogs =>
+            vaultLogs.sort((a, b) => Number(b.timestamp) - Number(a.timestamp))[0]
+        )
+    )
+
+    const vaultStatusLogs = (await getLogs({
+        targets: vaults,
+        eventAbi: eulerVaultABI.vaultStatus,
+        flatten: false
+    }))
+
+    vaultStatusLogs.forEach((logs, vaultIndex) => {
+        const prevDayLog = lastEventsFromPrevDay[vaultIndex]
         
-        if (!startValue || !endValue || !borrows || BigInt(startValue) === 0n) {
+        if (!prevDayLog) {
             return
         }
 
-        // Calculate interest from accumulator growth: totalBorrows * (newAccumulator / oldAccumulator - 1)
-        const ratio = (BigInt(endValue) * BigInt(1e18)) / BigInt(startValue)
-        
-        // Only proceed if there was accumulator growth (ratio > 1e18)
-        if (ratio > BigInt(1e18)) {
-            const interest = (BigInt(borrows) * (ratio - BigInt(1e18))) / BigInt(1e18)
-            dailyFees.add(underlyings[vaultIndex], interest)
-        }
+        // Process the event logs here for fee calculation
+        // TODO: Implement the actual fee calculation logic based on vault status events
     })
 
     const logs = (await getLogs({ targets: vaults, eventAbi: eulerVaultABI.convertFees, flatten: false })).map((vaultLogs) => {
